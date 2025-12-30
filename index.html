@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>預算管理查詢系統</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.mini.min.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&display=swap');
+        html { font-size: 20px; }
+        body { font-family: 'Noto Sans TC', sans-serif; background-color: #f8fafc; -webkit-font-smoothing: antialiased; }
+        .header-title { font-size: 1.25rem !important; }
+        .header-subtitle { font-size: 0.7rem !important; }
+        .spinner { border: 3px solid rgba(0,0,0,0.1); width: 30px; height: 30px; border-radius: 50%; border-left-color: #3b82f6; animation: spin 0.8s linear infinite; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        .table-container { max-height: 65vh; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+        .table-container::-webkit-scrollbar { width: 6px; }
+        .table-container::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
+        
+        /* 針對資料列表文字放大 30% */
+        .data-table-text { font-size: 1.3rem !important; }
+        .data-table-header { font-size: 1.1rem !important; }
+    </style>
+</head>
+<body class="min-h-screen p-4 md:p-8">
+
+    <div id="app" class="max-w-6xl mx-auto">
+        <!-- 初始化遮罩 -->
+        <div id="loadingOverlay" class="fixed inset-0 bg-white flex flex-col items-center justify-center z-50 transition-opacity duration-300">
+            <div class="spinner mb-4"></div>
+            <p id="loadingText" class="text-gray-400 text-sm">正在初始化本地資料庫...</p>
+        </div>
+
+        <header class="mb-6 text-center border-b pb-4 border-gray-200">
+            <h1 class="header-title font-bold text-gray-800">預算管理查詢系統</h1>
+            <p id="statusMsg" class="header-subtitle text-gray-500 mt-1">本地存檔模式：資料儲存在您的瀏覽器中</p>
+        </header>
+
+        <!-- 上傳區域 (無資料時顯示) -->
+        <div id="uploadZone" class="hidden bg-white border-2 border-dashed border-gray-300 rounded-xl p-10 mb-8 text-center cursor-pointer hover:border-blue-400 transition-colors shadow-sm">
+            <div class="flex flex-col items-center">
+                <span class="text-4xl mb-3">📁</span>
+                <p class="text-gray-500 text-lg font-bold">尚未載入資料，請點擊上傳 Excel 檔案</p>
+                <input type="file" id="fileInput" class="hidden" accept=".xlsx, .xls">
+            </div>
+        </div>
+
+        <!-- 內容主體 -->
+        <div id="contentZone" class="hidden space-y-6">
+            <div class="flex justify-between items-center">
+                <div class="bg-blue-100 text-blue-700 text-xs px-3 py-1 rounded-full font-bold italic">離線存檔已就緒</div>
+                <button id="resetBtn" class="text-sm text-red-400 hover:text-red-600 bg-red-50 px-4 py-2 rounded-lg border border-red-100">清除存檔並重新上傳</button>
+            </div>
+
+            <!-- 篩選器 -->
+            <div class="bg-white rounded-xl shadow-sm p-6 border border-gray-100">
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <div>
+                        <label class="block text-sm font-bold text-gray-600 mb-2">案別快選</label>
+                        <select id="projectSelect" class="w-full border border-gray-200 rounded-lg px-4 py-2 text-base focus:ring-2 focus:ring-blue-500/20 outline-none"></select>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-bold text-gray-600 mb-2">關鍵字搜尋</label>
+                        <input type="text" id="keywordInput" placeholder="輸入案別搜尋..." class="w-full border border-gray-200 rounded-lg px-4 py-2 text-base outline-none">
+                    </div>
+                </div>
+                <div class="mt-4 flex justify-between items-center border-t pt-4">
+                    <span id="saveTimeInfo" class="text-xs text-gray-400 italic"></span>
+                    <p class="text-sm text-gray-500">篩選結果：<span id="countDisplay" class="text-xl font-bold text-blue-500">0</span> 筆</p>
+                </div>
+            </div>
+
+            <!-- 資料列表 -->
+            <div class="bg-white rounded-xl shadow-md border border-gray-200 overflow-hidden">
+                <div class="table-container">
+                    <table class="w-full text-left">
+                        <thead class="sticky top-0 bg-gray-50 z-10 shadow-sm">
+                            <tr class="text-gray-500 border-b data-table-header">
+                                <th class="p-4 font-bold">案別</th>
+                                <th class="p-4 font-bold text-right">建坪</th>
+                                <th class="p-4 font-bold text-right">原始(元/坪)</th>
+                                <th class="p-4 font-bold text-right">修正(元/坪)</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tableBody" class="divide-y divide-gray-100 data-table-text"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="toast" class="fixed bottom-6 left-1/2 -translate-x-1/2 bg-gray-800 text-white px-6 py-3 rounded-full shadow-lg opacity-0 transition-opacity pointer-events-none text-sm z-[100]"></div>
+
+    <script>
+        /**
+         * 使用 IndexedDB 實作本地持久化存儲 (免雲端)
+         */
+        const DB_NAME = 'BudgetAppDB';
+        const STORE_NAME = 'BudgetData';
+        let db;
+        let rawData = [];
+        const DISPLAY_LIMIT = 300;
+        let debounceTimer = null;
+
+        const el = {
+            loading: document.getElementById('loadingOverlay'),
+            loadingText: document.getElementById('loadingText'),
+            uploadZone: document.getElementById('uploadZone'),
+            contentZone: document.getElementById('contentZone'),
+            fileInput: document.getElementById('fileInput'),
+            tableBody: document.getElementById('tableBody'),
+            projectSelect: document.getElementById('projectSelect'),
+            keywordInput: document.getElementById('keywordInput'),
+            countDisplay: document.getElementById('countDisplay'),
+            saveTimeInfo: document.getElementById('saveTimeInfo'),
+            toast: document.getElementById('toast'),
+            resetBtn: document.getElementById('resetBtn')
+        };
+
+        // --- 資料庫操作 ---
+        const initDB = () => {
+            return new Promise((resolve, reject) => {
+                const request = indexedDB.open(DB_NAME, 1);
+                request.onupgradeneeded = (e) => {
+                    const db = e.target.result;
+                    if (!db.objectStoreNames.contains(STORE_NAME)) {
+                        db.createObjectStore(STORE_NAME);
+                    }
+                };
+                request.onsuccess = (e) => {
+                    db = e.target.result;
+                    resolve(db);
+                };
+                request.onerror = (e) => reject(e);
+            });
+        };
+
+        const saveDataToLocal = (data) => {
+            return new Promise((resolve) => {
+                const tx = db.transaction(STORE_NAME, 'readwrite');
+                const store = tx.objectStore(STORE_NAME);
+                const payload = {
+                    items: data,
+                    updatedAt: new Date().toISOString()
+                };
+                store.put(payload, 'latest');
+                tx.oncomplete = () => resolve();
+            });
+        };
+
+        const loadDataFromLocal = () => {
+            return new Promise((resolve) => {
+                const tx = db.transaction(STORE_NAME, 'readonly');
+                const store = tx.objectStore(STORE_NAME);
+                const request = store.get('latest');
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => resolve(null);
+            });
+        };
+
+        const clearLocalData = () => {
+            return new Promise((resolve) => {
+                const tx = db.transaction(STORE_NAME, 'readwrite');
+                const store = tx.objectStore(STORE_NAME);
+                store.delete('latest');
+                tx.oncomplete = () => resolve();
+            });
+        };
+
+        // --- UI 操作 ---
+        const showToast = (m) => {
+            el.toast.textContent = m;
+            el.toast.style.opacity = '1';
+            setTimeout(() => el.toast.style.opacity = '0', 2000);
+        };
+
+        const formatCcy = (v) => Math.round(v || 0).toLocaleString();
+
+        const render = () => {
+            const sel = el.projectSelect.value;
+            const key = el.keywordInput.value.toLowerCase();
+            
+            const res = [];
+            for(let i=0; i<rawData.length; i++) {
+                const d = rawData[i];
+                if((!sel || d.project === sel) && (!key || d.project.toLowerCase().includes(key))) {
+                    res.push(d);
+                }
+            }
+
+            const list = res.slice(0, DISPLAY_LIMIT);
+            let html = '';
+            for(let i=0; i<list.length; i++) {
+                const item = list[i];
+                html += `<tr class="hover:bg-gray-50">
+                    <td class="p-4 text-gray-700 font-medium">${item.project}</td>
+                    <td class="p-4 text-right">${formatCcy(item.area)}</td>
+                    <td class="p-4 text-right text-blue-600 font-bold">${formatCcy(item.priceOrig)}</td>
+                    <td class="p-4 text-right text-emerald-600 font-bold">${formatCcy(item.priceMod)}</td>
+                </tr>`;
+            }
+
+            if(res.length > DISPLAY_LIMIT) {
+                html += `<tr><td colspan="4" class="p-4 text-center text-xs text-orange-400 bg-orange-50 italic">僅顯示前 ${DISPLAY_LIMIT} 筆結果</td></tr>`;
+            } else if(res.length === 0) {
+                html += `<tr><td colspan="4" class="p-10 text-center text-gray-300 font-bold">無篩選結果</td></tr>`;
+            }
+
+            el.tableBody.innerHTML = html;
+            el.countDisplay.textContent = res.length;
+        };
+
+        const updateUI = (data, meta = null) => {
+            rawData = data || [];
+            if(rawData.length > 0) {
+                el.uploadZone.classList.add('hidden');
+                el.contentZone.classList.remove('hidden');
+                
+                const pjs = Array.from(new Set(rawData.map(d => d.project))).sort();
+                el.projectSelect.innerHTML = '<option value="">-- 全部案別 --</option>' + 
+                    pjs.map(p => `<option value="${p}">${p}</option>`).join('');
+                
+                if (meta && meta.updatedAt) {
+                    el.saveTimeInfo.textContent = `上次存檔時間: ${new Date(meta.updatedAt).toLocaleString()}`;
+                }
+                render();
+            } else {
+                el.uploadZone.classList.remove('hidden');
+                el.contentZone.classList.add('hidden');
+            }
+            el.loading.classList.add('hidden');
+        };
+
+        // --- 初始化與事件 ---
+        el.uploadZone.onclick = () => el.fileInput.click();
+        
+        el.fileInput.onchange = (e) => {
+            const f = e.target.files[0];
+            if(!f) return;
+            
+            el.loading.classList.remove('hidden');
+            el.loadingText.textContent = "解析檔案並儲存至本地...";
+            const r = new FileReader();
+            
+            r.onload = async (evt) => {
+                try {
+                    const data = new Uint8Array(evt.target.result);
+                    const wb = XLSX.read(data, { type: 'array', bookVBA: false });
+                    const sheet = wb.Sheets[wb.SheetNames[0]];
+                    const json = XLSX.utils.sheet_to_json(sheet, { header: 1 });
+                    
+                    const rows = [];
+                    for(let i=1; i<json.length; i++) {
+                        const r = json[i];
+                        if(r && r.length >= 3) {
+                            rows.push({
+                                project: String(r[2] || ''),
+                                area: parseFloat(r[3]) || 0,
+                                priceOrig: parseFloat(r[5]) || 0,
+                                priceMod: parseFloat(r[10]) || 0
+                            });
+                        }
+                    }
+                    
+                    await saveDataToLocal(rows);
+                    updateUI(rows, { updatedAt: new Date().toISOString() });
+                    showToast('資料已成功解析並儲存至本地');
+                } catch(err) {
+                    showToast('處理檔案失敗');
+                    el.loading.classList.add('hidden');
+                }
+            };
+            r.readAsArrayBuffer(f);
+        };
+
+        el.projectSelect.onchange = render;
+        el.keywordInput.oninput = () => { 
+            clearTimeout(debounceTimer); 
+            debounceTimer = setTimeout(render, 300); 
+        };
+        
+        el.resetBtn.onclick = async () => {
+            if(confirm('確定要清除本地存檔嗎？下次進入系統需重新上傳。')) {
+                await clearLocalData();
+                location.reload();
+            }
+        };
+
+        // 頁面加載時檢查本地是否有資料
+        window.onload = async () => {
+            try {
+                await initDB();
+                const savedData = await loadDataFromLocal();
+                if (savedData && savedData.items) {
+                    updateUI(savedData.items, savedData);
+                } else {
+                    updateUI([]);
+                }
+            } catch (err) {
+                console.error('DB Init Error', err);
+                updateUI([]);
+            }
+        };
+    </script>
+</body>
+</html>
